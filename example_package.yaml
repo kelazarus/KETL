@@ -1,0 +1,93 @@
+package:
+  name: example_etl
+  audit_connection: dw_conn   # watermarks and audit logs written here
+
+connections:
+  src_conn:
+    type: sqlserver
+    server: SOURCE-SQL-01
+    database: OperationsDB
+    auth: windows
+
+  dw_conn:
+    type: sqlserver
+    server: DW-SQL-01
+    database: DataWarehouse
+    auth: windows
+
+  customer_file:
+    type: csv
+    path: C:\Data\customers.csv
+    delimiter: ","
+    encoding: utf-8
+
+steps:
+  # Full reload — no PK or watermark required
+  - name: load_reference_data
+    source:
+      connection: src_conn
+      table: ref_countries
+    destination:
+      connection: dw_conn
+      table: stg_ref_countries
+    mode: full
+    schema:
+      on_new_source_column: add
+      on_missing_source_column: warn
+      on_type_change: error
+    depends_on: []
+
+  # Incremental upsert from SQL using a watermark column
+  - name: load_customers
+    source:
+      connection: src_conn
+      # :watermark is replaced at runtime with the last known value
+      query: "SELECT * FROM customers WHERE modified_date > :watermark"
+    destination:
+      connection: dw_conn
+      table: stg_customers
+    mode: upsert
+    primary_key: [customer_id]
+    watermark:
+      column: modified_date
+      type: datetime
+    schema:
+      on_new_source_column: add
+      on_missing_source_column: warn
+      on_type_change: error
+    column_map:
+      src_cust_id: customer_id   # rename source column on the way in
+    depends_on: []
+
+  # Load from CSV (schema inferred from file)
+  - name: load_customers_from_file
+    source:
+      connection: customer_file
+    destination:
+      connection: dw_conn
+      table: stg_customers_file
+    mode: full
+    schema:
+      on_new_source_column: add
+      on_missing_source_column: warn
+      on_type_change: warn
+    depends_on: [load_customers]
+
+  # Step that depends on both upstream steps completing
+  - name: load_orders
+    source:
+      connection: src_conn
+      table: orders
+    destination:
+      connection: dw_conn
+      table: stg_orders
+    mode: upsert
+    primary_key: [order_id]
+    watermark:
+      column: order_date
+      type: datetime
+    schema:
+      on_new_source_column: error
+      on_missing_source_column: warn
+      on_type_change: error
+    depends_on: [load_customers, load_reference_data]
